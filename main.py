@@ -33,7 +33,7 @@ START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
 # ═══════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════
 AC_EVENT_MODE = True        # push-based (fastest)
-AC_POLL_INTERVAL = 0.2      # fallback polling (agar event fail ho)
+AC_POLL_INTERVAL = 0.1      # fallback polling (agar event fail ho)
 AC_SEND_GAP = 0.2           # comments ke beech gap
 AC_BATCH_LIMIT = 3          # ek check me max 3 posts (fast)
 AC_PING_INTERVAL = 8        # connection warm
