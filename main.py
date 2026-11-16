@@ -32,7 +32,7 @@ IST_TZ = ZoneInfo("Asia/Kolkata")
 START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
 # ═══════════════ AUTO COMMENT TUNING (FAST) ═══════════════
-AC_POLL_INTERVAL = 0.5      # har 0.5 sec check (bahut fast)
+AC_POLL_INTERVAL = 0.1      # har 0.5 sec check (bahut fast)
 AC_SEND_GAP = 0.3           # comments ke beech gap (rate-limit safe)
 AC_BATCH_LIMIT = 5          # ek check me max 5 posts
 AC_PING_INTERVAL = 10       # connection warm rakhne ke liye ping
