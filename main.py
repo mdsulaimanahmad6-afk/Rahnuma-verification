@@ -64,6 +64,22 @@ _TEMP_CLIENTS: dict[str, TelegramClient] = {}
 _login_steps: dict[int, str] = {} 
 PING_OFFSET = 0.088
 
+# ═══════════════ AUTO COMMENT GLOBALS ═══════════════
+auto_comment_defaults = [
+    "Nice post! ❤️",
+    "Great content 🔥",
+    "Awesome share 👍",
+    "Loved this 😍",
+    "Keep it up ✨",
+    "Beautiful post 🌸",
+    "Superb 💯",
+]
+# key = (owner_id, channel_id)
+# value = {"channel_link": str, "message": str_or_None, "last_seen_id": int, "started_at": float, "owner_id": int, "channel_id": int}
+auto_comment_channels = {}
+# key = (owner_id, channel_id) -> asyncio.Task
+auto_comment_tasks = {}
+
 async def _safe_disconnect(cl):
     try: await cl.disconnect()
     except: pass
@@ -91,6 +107,12 @@ async def kill_userbot(owner_id: int, remove_session: bool = True):
     if remove_session:
         await users_col.update_one({"owner_id": owner_id}, {"$set": {"active": False}})
         await sessions_col.delete_one({"owner_id": owner_id})
+    # us user ke saare auto comment monitors band karo
+    for key in list(auto_comment_channels.keys()):
+        if key[0] == owner_id:
+            auto_comment_channels.pop(key, None)
+            t = auto_comment_tasks.pop(key, None)
+            if t: t.cancel()
 
 async def restore_all_userbots():
     cursor = users_col.find({"active": True})
@@ -220,6 +242,10 @@ async def help_cmd(event):
         "▸ `.scdlch` — Channel post pe comment schedule karein\n"
         "▸ `.schedules` — Pending list\n"
         "▸ `.cancelschedule` — Cancel karein\n\n"
+        "💬 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ:**\n"
+        "▸ `.autocomment` — Channel auto comment start\n"
+        "▸ `.stopautocomment` — Band karein\n"
+        "▸ `.autocommentlist` — List dekhein\n\n"
     )
     if event.sender_id == OWNER_ID:
         text += (
@@ -433,6 +459,201 @@ async def sync_cmd(event):
     except Exception as e: await msg.edit(f"❌ Failed: `{str(e)[:100]}`")
 
 # ═══════════════════════════════════════════════
+# AUTO COMMENT CORE (MULTI-USER)
+# ═══════════════════════════════════════════════
+async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
+    """Har user ke apne userbot se uske channel pe comment."""
+    key = (owner_id, channel_id)
+    cli = user_bots.get(owner_id)
+    if not cli:
+        log.error(f"autocomment: userbot {owner_id} not connected")
+        auto_comment_channels.pop(key, None)
+        auto_comment_tasks.pop(key, None)
+        return
+
+    try:
+        chan_entity = await cli.get_entity(channel_id)
+    except Exception as e:
+        log.error(f"autocomment: cannot fetch channel {channel_id}: {e}")
+        auto_comment_channels.pop(key, None)
+        auto_comment_tasks.pop(key, None)
+        return
+
+    state = auto_comment_channels.get(key, {})
+    if state.get("last_seen_id") is None:
+        try:
+            msgs = await cli.get_messages(chan_entity, limit=1)
+            state["last_seen_id"] = msgs[0].id if msgs else 0
+        except Exception:
+            state["last_seen_id"] = 0
+        auto_comment_channels[key] = state
+
+    log.info(f"💬 autocomment started for user={owner_id} {channel_link} (last_id={state['last_seen_id']})")
+
+    while True:
+        if key not in auto_comment_channels:
+            return
+        try:
+            await asyncio.sleep(30)
+            if key not in auto_comment_channels:
+                return
+
+            new_msgs = await cli.get_messages(
+                chan_entity,
+                min_id=auto_comment_channels[key].get("last_seen_id", 0),
+                limit=20
+            )
+            if not new_msgs:
+                continue
+
+            for msg in sorted(new_msgs, key=lambda m: m.id):
+                if msg.id <= auto_comment_channels[key].get("last_seen_id", 0):
+                    continue
+                text = msg_to_send
+                if text is None:
+                    text = random.choice(auto_comment_defaults)
+                try:
+                    await cli.send_message(chan_entity, text, comment_to=msg.id)
+                    log.info(f"💬 user={owner_id} commented on {channel_link} post {msg.id}")
+                    await asyncio.sleep(3)
+                except Exception as e:
+                    log.warning(f"autocomment send failed on {msg.id}: {e}")
+                auto_comment_channels[key]["last_seen_id"] = msg.id
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            log.warning(f"autocomment loop error: {e}")
+            await asyncio.sleep(15)
+
+async def autocomment_cmd(event):
+    uid = event.sender_id
+    cli = user_bots.get(uid)
+    if not cli:
+        await event.reply("❌ Pehle `/login` karo (bot DM me).")
+        return
+
+    raw = get_args(event.message).strip()
+    if not raw:
+        await event.reply(
+            "**💬 Auto Comment**\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "`.autocomment <channel_link>` — default 7 random messages me se\n"
+            "`.autocomment <channel_link> <message>` — custom message\n"
+            "`.stopautocomment <channel_link>` — band karo\n"
+            "`.stopautocomment all` — sab band\n"
+            "`.autocommentlist` — list dikhao\n\n"
+            "⚠️ Channel public ho + discussion group attached ho",
+            parse_mode='markdown'
+        )
+        return
+
+    parts = raw.split(" ", 1)
+    link = parts[0].strip()
+    custom_msg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+
+    m = re.search(r't\.me/(?:s/)?([A-Za-z0-9_]+)', link)
+    if not m:
+        await event.reply("❌ Invalid channel link. Example: `https://t.me/mychannel`", parse_mode='markdown')
+        return
+    uname = m.group(1)
+
+    try:
+        chan = await cli.get_entity(uname)
+    except Exception as e:
+        await event.reply(f"❌ Channel resolve failed: `{str(e)[:150]}`", parse_mode='markdown')
+        return
+
+    if getattr(chan, 'broadcast', False) is False and getattr(chan, 'megagroup', False) is False:
+        await event.reply("❌ Ye channel nahi lag raha.")
+        return
+
+    chan_id = chan.id
+    key = (uid, chan_id)
+    if key in auto_comment_channels:
+        await event.reply(f"⚠️ Already monitoring: `{uname}`\nPehle `.stopautocomment {link}` karo.", parse_mode='markdown')
+        return
+
+    auto_comment_channels[key] = {
+        "channel_link": f"https://t.me/{uname}",
+        "message": custom_msg,
+        "last_seen_id": None,
+        "started_at": time.time(),
+        "owner_id": uid,
+        "channel_id": chan_id,
+    }
+    task = asyncio.create_task(_autocomment_worker(uid, chan_id, f"https://t.me/{uname}", custom_msg))
+    auto_comment_tasks[key] = task
+
+    msg_preview = custom_msg if custom_msg else f"Default random ({len(auto_comment_defaults)} options)"
+    await event.reply(
+        f"✅ **Auto Comment Started**\n"
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+        f"📢 Channel: `{uname}`\n"
+        f"💬 Message: {msg_preview}\n\n"
+        f"Har nayi post pe comment jayega.\n"
+        f"Band karne ke liye: `.stopautocomment {link}`",
+        parse_mode='markdown'
+    )
+
+async def stopautocomment_cmd(event):
+    uid = event.sender_id
+    raw = get_args(event.message).strip()
+    if not raw:
+        await event.reply("❌ Usage: `.stopautocomment <channel_link>` ya `.stopautocomment all`", parse_mode='markdown')
+        return
+
+    if raw.lower() == "all":
+        stopped = 0
+        for key in list(auto_comment_channels.keys()):
+            if key[0] == uid:
+                auto_comment_channels.pop(key, None)
+                t = auto_comment_tasks.pop(key, None)
+                if t: t.cancel()
+                stopped += 1
+        await event.reply(f"✅ **{stopped} monitor(s) stopped.**")
+        return
+
+    m = re.search(r't\.me/(?:s/)?([A-Za-z0-9_]+)', raw)
+    if not m:
+        await event.reply("❌ Invalid link.")
+        return
+    uname = m.group(1)
+
+    cli = user_bots.get(uid)
+    if not cli:
+        await event.reply("❌ Pehle `/login` karo.")
+        return
+    try:
+        chan = await cli.get_entity(uname)
+    except Exception as e:
+        await event.reply(f"❌ Resolve failed: `{str(e)[:150]}`", parse_mode='markdown')
+        return
+
+    key = (uid, chan.id)
+    if key not in auto_comment_channels:
+        await event.reply(f"⚠️ `{uname}` aapke monitor me nahi hai.")
+        return
+    auto_comment_channels.pop(key, None)
+    t = auto_comment_tasks.pop(key, None)
+    if t: t.cancel()
+    await event.reply(f"✅ **Stopped:** `{uname}`", parse_mode='markdown')
+
+async def autocommentlist_cmd(event):
+    uid = event.sender_id
+    keys = [k for k in auto_comment_channels.keys() if k[0] == uid]
+    if not keys:
+        await event.reply("📭 Aapka koi channel monitor nahi ho raha.")
+        return
+    txt = f"💬 **Your Auto Comment List ({len(keys)})**\n" + "═" * 25 + "\n\n"
+    for i, k in enumerate(keys, 1):
+        info = auto_comment_channels[k]
+        link = info.get("channel_link", str(k[1]))
+        msg = info.get("message")
+        mp = f"`{msg[:40]}`" if msg else "Default random"
+        txt += f"{i}. {link}\n   💬 {mp}\n   🆔 `{k[1]}`\n\n"
+    await event.reply(txt, parse_mode='markdown')
+
+# ═══════════════════════════════════════════════
 # OWNER COMMANDS
 # ═══════════════════════════════════════════════
 async def users_cmd(event):
@@ -498,7 +719,12 @@ async def stats_cmd(event):
     total_u = await users_col.count_documents({"active": True})
     total_s = await sched_col.count_documents({"status": "pending"})
     online = sum(1 for u in user_bots.values() if u.is_connected())
-    await event.reply(f"📊 **Bot Stats**\n\n👥 Users: `{total_u}` (Online: `{online}`)\n⏰ Pending Schedules: `{total_s}`")
+    await event.reply(
+        f"📊 **Bot Stats**\n\n"
+        f"👥 Users: `{total_u}` (Online: `{online}`)\n"
+        f"⏰ Pending Schedules: `{total_s}`\n"
+        f"💬 AutoComment (all users): `{len(auto_comment_channels)}`"
+    )
 
 # ═══════════════════════════════════════════════
 # HEALTH & STARTUP
@@ -535,6 +761,11 @@ async def main():
     bot.add_event_handler(cancelschedule_cmd, events.NewMessage(pattern=r"^[./]cancelschedule(?:\s|$)"))
     bot.add_event_handler(alive_cmd, events.NewMessage(pattern=r"^[./]alive$"))
     bot.add_event_handler(sync_cmd, events.NewMessage(pattern=r"^[./]sync$"))
+
+    # ── AUTO COMMENT COMMANDS (GLOBAL - KISI BHI CHAT ME) ──
+    bot.add_event_handler(autocomment_cmd, events.NewMessage(pattern=r"^[./]autocomment(?:\s|$)"))
+    bot.add_event_handler(stopautocomment_cmd, events.NewMessage(pattern=r"^[./]stopautocomment(?:\s|$)"))
+    bot.add_event_handler(autocommentlist_cmd, events.NewMessage(pattern=r"^[./]autocommentlist$"))
 
     # ── OWNER COMMANDS ──
     bot.add_event_handler(users_cmd, events.NewMessage(pattern=r"^[./]users$", func=lambda e: e.is_private and not e.out))
