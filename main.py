@@ -31,6 +31,12 @@ PORT = int(os.getenv("PORT", 8080))
 IST_TZ = ZoneInfo("Asia/Kolkata")
 START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
+# ═══════════════ AUTO COMMENT TUNING (FAST) ═══════════════
+AC_POLL_INTERVAL = 0.5      # har 0.5 sec check (bahut fast)
+AC_SEND_GAP = 0.3           # comments ke beech gap (rate-limit safe)
+AC_BATCH_LIMIT = 5          # ek check me max 5 posts
+AC_PING_INTERVAL = 10       # connection warm rakhne ke liye ping
+
 # ═══════════════════════════════════════════════
 # DATABASE SETUP
 # ═══════════════════════════════════════════════
@@ -75,7 +81,7 @@ auto_comment_defaults = [
     "Superb 💯",
 ]
 # key = (owner_id, channel_id)
-# value = {"channel_link": str, "message": str_or_None, "last_seen_id": int, "started_at": float, "owner_id": int, "channel_id": int}
+# value = {"channel_link", "message", "last_seen_id", "started_at", "owner_id", "channel_id", "entity"}
 auto_comment_channels = {}
 # key = (owner_id, channel_id) -> asyncio.Task
 auto_comment_tasks = {}
@@ -107,7 +113,6 @@ async def kill_userbot(owner_id: int, remove_session: bool = True):
     if remove_session:
         await users_col.update_one({"owner_id": owner_id}, {"$set": {"active": False}})
         await sessions_col.delete_one({"owner_id": owner_id})
-    # us user ke saare auto comment monitors band karo
     for key in list(auto_comment_channels.keys()):
         if key[0] == owner_id:
             auto_comment_channels.pop(key, None)
@@ -336,10 +341,8 @@ async def finalize_login(uid, cli, event):
     await pending_col.delete_one({"owner_id": uid})
     await spawn_userbot(uid)
     
-    # Notify User
     await event.reply(f"🎉 **USERBOT ACTIVE!**\n👤 `{me.first_name}`\n🆔 `{me.id}`\n\nTest karne ke liye `.alive` bhejo.")
     
-    # Notify Owner
     try:
         owner_msg = f"🔔 **New Login**\n👤 `{me.first_name}`\n🆔 `{me.id}`\n📛 @{me.username or 'None'}\n🕐 `{now_str}`"
         await bot.send_message(OWNER_ID, owner_msg, parse_mode='markdown')
@@ -459,10 +462,10 @@ async def sync_cmd(event):
     except Exception as e: await msg.edit(f"❌ Failed: `{str(e)[:100]}`")
 
 # ═══════════════════════════════════════════════
-# AUTO COMMENT CORE (MULTI-USER)
+# AUTO COMMENT CORE (ULTRA-FAST MULTI-USER)
 # ═══════════════════════════════════════════════
 async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
-    """Har user ke apne userbot se uske channel pe comment."""
+    """Ultra-fast: 0.5s polling, cached entity, instant reply."""
     key = (owner_id, channel_id)
     cli = user_bots.get(owner_id)
     if not cli:
@@ -471,14 +474,18 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
         auto_comment_tasks.pop(key, None)
         return
 
+    # ── Entity EK BAAR resolve karo, cache karo (fast) ──
+    chan_entity = None
     try:
         chan_entity = await cli.get_entity(channel_id)
+        auto_comment_channels[key]["entity"] = chan_entity
     except Exception as e:
         log.error(f"autocomment: cannot fetch channel {channel_id}: {e}")
         auto_comment_channels.pop(key, None)
         auto_comment_tasks.pop(key, None)
         return
 
+    # ── Pehli baar: latest post id save karo (purane posts pe comment na kare) ──
     state = auto_comment_channels.get(key, {})
     if state.get("last_seen_id") is None:
         try:
@@ -488,24 +495,38 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
             state["last_seen_id"] = 0
         auto_comment_channels[key] = state
 
-    log.info(f"💬 autocomment started for user={owner_id} {channel_link} (last_id={state['last_seen_id']})")
+    # ── Connection PRE-WARM: ping bhejo taaki socket active rahe ──
+    async def _keep_alive():
+        while key in auto_comment_channels:
+            try:
+                await cli(PingRequest(ping_id=random.randint(1, 10**9)))
+            except: pass
+            await asyncio.sleep(AC_PING_INTERVAL)
+    asyncio.create_task(_keep_alive())
+
+    log.info(f"💬 autocomment FAST started user={owner_id} {channel_link} (last_id={state['last_seen_id']})")
 
     while True:
         if key not in auto_comment_channels:
             return
         try:
-            await asyncio.sleep(30)
+            # ── ULTRA FAST polling: 0.5 sec ──
+            await asyncio.sleep(AC_POLL_INTERVAL)
             if key not in auto_comment_channels:
                 return
 
+            t0 = time.time()
             new_msgs = await cli.get_messages(
                 chan_entity,
                 min_id=auto_comment_channels[key].get("last_seen_id", 0),
-                limit=20
+                limit=AC_BATCH_LIMIT
             )
+            fetch_ms = (time.time() - t0) * 1000
+
             if not new_msgs:
                 continue
 
+            # ── Purane se naye order me, har naye post pe INSTANT comment ──
             for msg in sorted(new_msgs, key=lambda m: m.id):
                 if msg.id <= auto_comment_channels[key].get("last_seen_id", 0):
                     continue
@@ -513,17 +534,24 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
                 if text is None:
                     text = random.choice(auto_comment_defaults)
                 try:
+                    t1 = time.time()
                     await cli.send_message(chan_entity, text, comment_to=msg.id)
-                    log.info(f"💬 user={owner_id} commented on {channel_link} post {msg.id}")
-                    await asyncio.sleep(3)
+                    send_ms = (time.time() - t1) * 1000
+                    log.info(f"⚡ user={owner_id} commented on post {msg.id} | fetch={fetch_ms:.0f}ms send={send_ms:.0f}ms")
                 except Exception as e:
                     log.warning(f"autocomment send failed on {msg.id}: {e}")
                 auto_comment_channels[key]["last_seen_id"] = msg.id
+
+                # ── Comments ke beech minimal gap (rate-limit safety) ──
+                if key not in auto_comment_channels:
+                    return
+                await asyncio.sleep(AC_SEND_GAP)
+
         except asyncio.CancelledError:
             return
         except Exception as e:
             log.warning(f"autocomment loop error: {e}")
-            await asyncio.sleep(15)
+            await asyncio.sleep(2)
 
 async def autocomment_cmd(event):
     uid = event.sender_id
@@ -535,14 +563,15 @@ async def autocomment_cmd(event):
     raw = get_args(event.message).strip()
     if not raw:
         await event.reply(
-            "**💬 Auto Comment**\n"
+            "**💬 Auto Comment (FAST)**\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            "`.autocomment <channel_link>` — default 7 random messages me se\n"
+            "`.autocomment <channel_link>` — default 7 random messages\n"
             "`.autocomment <channel_link> <message>` — custom message\n"
             "`.stopautocomment <channel_link>` — band karo\n"
             "`.stopautocomment all` — sab band\n"
             "`.autocommentlist` — list dikhao\n\n"
-            "⚠️ Channel public ho + discussion group attached ho",
+            "⚡ Polling: 0.5 sec | Gap: 0.3 sec\n"
+            "⚠️ Channel public + discussion group attached ho",
             parse_mode='markdown'
         )
         return
@@ -580,16 +609,18 @@ async def autocomment_cmd(event):
         "started_at": time.time(),
         "owner_id": uid,
         "channel_id": chan_id,
+        "entity": chan,   # cached entity = fast
     }
     task = asyncio.create_task(_autocomment_worker(uid, chan_id, f"https://t.me/{uname}", custom_msg))
     auto_comment_tasks[key] = task
 
     msg_preview = custom_msg if custom_msg else f"Default random ({len(auto_comment_defaults)} options)"
     await event.reply(
-        f"✅ **Auto Comment Started**\n"
+        f"✅ **Auto Comment Started (FAST MODE)**\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
         f"📢 Channel: `{uname}`\n"
-        f"💬 Message: {msg_preview}\n\n"
+        f"💬 Message: {msg_preview}\n"
+        f"⚡ Polling: `{AC_POLL_INTERVAL}s` | Gap: `{AC_SEND_GAP}s`\n\n"
         f"Har nayi post pe comment jayega.\n"
         f"Band karne ke liye: `.stopautocomment {link}`",
         parse_mode='markdown'
