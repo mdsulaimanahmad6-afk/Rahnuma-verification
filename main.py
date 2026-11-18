@@ -33,7 +33,7 @@ START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
 # ═══════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════
 AC_EVENT_MODE = True
-AC_POLL_INTERVAL = 0.1
+AC_POLL_INTERVAL = 0.2
 AC_SEND_GAP = 0.2
 AC_BATCH_LIMIT = 3
 AC_PING_INTERVAL = 8
@@ -246,7 +246,7 @@ async def help_cmd(event):
         "⏰ **sᴄʜᴇᴅᴜʟᴇʀ:**\n"
         "▸ `.scdl` — Message schedule karein\n"
         "▸ `.scdlch` — Channel post pe comment schedule karein\n"
-        "▸ `.schedule` — **Reply karke schedule (long message)**\n"
+        "▸ `.schedule` — **Reply karke schedule (long message, username/ID)**\n"
         "▸ `.schedules` — Pending list\n"
         "▸ `.cancelschedule` — Cancel karein\n\n"
         "💬 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ:**\n"
@@ -424,38 +424,30 @@ async def schedulech_cmd(event):
     confirm_msg = await event.reply(f"✅ **CHANNEL COMMENT SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n📢 `{cname}`\n🕐 `{doc['scheduled_short']}`\n⏳ `{h}h {m2}m {s}s`\n📝 {preview}", parse_mode='markdown')
     await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
 
-# ═══════════════ NAYA: REPLY-BASED SCHEDULE (LONG MESSAGE) ═══════════════
+# ═══════════════ NAYA: REPLY-BASED SCHEDULE (USERNAME + ID DONO) ═══════════════
 async def schedule_reply_cmd(event):
-    """
-    .schedule <date> <time> <target>
-    Kisi bhi message ko reply karke yeh command do.
-    Reply wala message EXACT (jaisa likha, waisa hi) schedule ho jayega.
-    """
     cli = user_bots.get(event.sender_id)
     if not cli:
         return await event.reply("❌ Pehle `/login` karo.")
 
-    # Reply check
     if not event.is_reply:
         return await event.reply(
             "❌ **Kisi message ko reply karke yeh command do.**\n\n"
             "**Format:** `.schedule <date> <time> <target>`\n"
-            "**Example:** `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`",
+            "**Examples:**\n"
+            "• `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`\n"
+            "• `.schedule 2026-11-17 02:30:00 PM 123456789` (user ID)\n"
+            "• `.schedule 2026-11-17 02:30:00 PM -1001234567890` (group/channel ID)",
             parse_mode='markdown'
         )
 
     args = get_args(event.message).strip()
     if not args:
-        return await event.reply(
-            "❌ **Format:** `.schedule <date> <time> <target>`\n"
-            "**Example:** `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`",
-            parse_mode='markdown'
-        )
+        return await event.reply("❌ **Format:** `.schedule <date> <time> <target>`")
 
-    # Args parse: date time [AM/PM] target
     parts = args.split()
-    if len(parts) < 2:
-        return await event.reply("❌ Date aur time dono chahiye.")
+    if len(parts) < 3:
+        return await event.reply("❌ Date, time aur target — teeno chahiye.")
     date_str = parts[0]
     time_str = parts[1]
     consumed = 2
@@ -463,10 +455,9 @@ async def schedule_reply_cmd(event):
         time_str += f" {parts[2].upper()}"
         consumed = 3
     if len(parts) <= consumed:
-        return await event.reply("❌ Target (channel/username) bhi chahiye.\nExample: `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`")
+        return await event.reply("❌ Target (username ya ID) bhi chahiye.")
     target_str = parts[consumed]
 
-    # Time parse
     try:
         sched_ts = _parse_schedule_time(date_str, time_str).timestamp()
         if sched_ts <= time.time():
@@ -474,38 +465,76 @@ async def schedule_reply_cmd(event):
     except Exception as e:
         return await event.reply(f"❌ `{str(e)[:120]}`")
 
-    # Reply message ko EXACT copy karo (text + formatting + line gaps)
     rm = await event.get_reply_message()
     if not rm:
         return await event.reply("❌ Reply message nahi mila.")
-
     msg_text = (rm.message or "").strip() if rm.message else ""
-    # Agar text nahi hai to caption (media) use karo
     if not msg_text and getattr(rm, 'media', None) and getattr(rm, 'text', None):
         msg_text = rm.text.strip()
     if not msg_text:
         return await event.reply("❌ Reply message me koi text nahi hai.")
 
-    # Target resolve
-    try:
-        if target_str.startswith("@") or target_str.startswith("http"):
-            uname = target_str.split("/")[-1].lstrip("@")
-            ent = await cli.get_entity(uname)
-        elif target_str.startswith("-") or target_str.isdigit():
-            ent = await cli.get_entity(int(target_str))
-        else:
-            ent = await cli.get_entity(target_str)
-        target_id = ent.id
-        tname = getattr(ent, 'first_name', getattr(ent, 'title', str(target_id)))
-    except Exception as e:
-        return await event.reply(f"❌ Target not found: `{str(e)[:120]}`")
+    # ═══ TARGET RESOLVE (username + ID) ═══
+    target_id = None
+    tname = "Unknown"
+    clean_target = target_str.strip()
+    if "t.me/" in clean_target:
+        clean_target = clean_target.split("t.me/")[-1].split("/")[0]
+    clean_target = clean_target.lstrip("@")
+    is_numeric = clean_target.lstrip("-").isdigit()
 
-    # Schedule doc (raw text exactly as-is)
+    try:
+        if is_numeric:
+            num_id = int(clean_target)
+            ent = None
+            try:
+                ent = await cli.get_entity(num_id)
+            except Exception:
+                pass
+            if ent is None:
+                try:
+                    from telethon.tl.functions.users import GetUsersRequest
+                    res = await cli(GetUsersRequest([num_id]))
+                    if res and res[0]: ent = res[0]
+                except Exception:
+                    pass
+            if ent is None:
+                try:
+                    from telethon.tl.types import InputChannel
+                    from telethon.tl.functions.channels import GetChannelsRequest
+                    res = await cli(GetChannelsRequest([InputChannel(num_id, 0)]))
+                    if res and res.chats: ent = res.chats[0]
+                except Exception:
+                    pass
+            if ent is None:
+                raise Exception("ID se entity resolve nahi hui")
+        else:
+            ent = await cli.get_entity(clean_target)
+
+        target_id = ent.id
+        tname = getattr(ent, 'first_name', None) or getattr(ent, 'title', None) or str(target_id)
+        if getattr(ent, 'first_name', None):
+            tname = ent.first_name + (" " + ent.last_name if getattr(ent, 'last_name', None) else "")
+    except Exception as e:
+        return await event.reply(
+            f"❌ **Target resolve nahi ho paya:** `{target_str}`\n"
+            f"Error: `{str(e)[:150]}`\n\n"
+            f"**Tips:**\n"
+            f"• Username: `@The_ECLSE` (public)\n"
+            f"• User ID: `123456789` (private user)\n"
+            f"• Group/Channel ID: `-1001234567890`\n"
+            f"• Tumhara account us chat ka member hona chahiye\n"
+            f"• Private user ke liye pehle usse chat kiya ho",
+            parse_mode='markdown'
+        )
+
+    # ═══ SCHEDULE SAVE ═══
     doc = {
         "_id": str(ObjectId()),
         "owner_id": event.sender_id,
         "target_id": target_id,
-        "text": msg_text,                  # EXACT text (line gaps, formatting sab preserved)
+        "target_raw": target_str,
+        "text": msg_text,
         "reply_to_msg_id": None,
         "comment_to": None,
         "scheduled_ts": sched_ts,
@@ -513,7 +542,7 @@ async def schedule_reply_cmd(event):
         "scheduled_str": _fmt_ist_full(sched_ts),
         "status": "pending",
         "created_at": time.time(),
-        "source": "reply_schedule",        # track ke liye
+        "source": "reply_schedule",
     }
     await sched_col.insert_one(doc)
     asyncio.create_task(_scheduler_runner(cli, doc))
@@ -523,7 +552,7 @@ async def schedule_reply_cmd(event):
     confirm_msg = await event.reply(
         f"✅ **REPLY SCHEDULED!**\n"
         f"🆔 `{doc['_id'][:8]}`\n"
-        f"🎯 `{tname}`\n"
+        f"🎯 `{tname}` (ID: `{target_id}`)\n"
         f"🕐 `{doc['scheduled_short']}`\n"
         f"⏳ `{h}h {m}m {s}s`\n"
         f"📝 {preview}",
@@ -571,7 +600,7 @@ async def sync_cmd(event):
     except Exception as e: await msg.edit(f"❌ Failed: `{str(e)[:100]}`")
 
 # ═══════════════════════════════════════════════
-# AUTO COMMENT CORE (SUPERFAST: EVENT + POLLING FALLBACK)
+# AUTO COMMENT CORE (SUPERFAST)
 # ═══════════════════════════════════════════════
 async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
     key = (owner_id, channel_id)
@@ -911,7 +940,6 @@ async def main():
     # ── GLOBAL COMMANDS ──
     bot.add_event_handler(schedule_cmd, events.NewMessage(pattern=r"^[./]scdl(?:\s|$)"))
     bot.add_event_handler(schedulech_cmd, events.NewMessage(pattern=r"^[./]scdlch(?:\s|$)"))
-    # ── NAYA: reply-based schedule ──
     bot.add_event_handler(schedule_reply_cmd, events.NewMessage(pattern=r"^[./]schedule(?:\s|$)"))
     bot.add_event_handler(schedules_cmd, events.NewMessage(pattern=r"^[./]schedules$"))
     bot.add_event_handler(cancelschedule_cmd, events.NewMessage(pattern=r"^[./]cancelschedule(?:\s|$)"))
