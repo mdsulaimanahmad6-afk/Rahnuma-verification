@@ -33,7 +33,7 @@ START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
 # ═══════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════
 AC_EVENT_MODE = True
-AC_POLL_INTERVAL = 0.2
+AC_POLL_INTERVAL = 0.1
 AC_SEND_GAP = 0.2
 AC_BATCH_LIMIT = 3
 AC_PING_INTERVAL = 8
