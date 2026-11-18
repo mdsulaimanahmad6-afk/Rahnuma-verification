@@ -32,11 +32,11 @@ IST_TZ = ZoneInfo("Asia/Kolkata")
 START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
 # ═══════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════
-AC_EVENT_MODE = True        # push-based (fastest)
-AC_POLL_INTERVAL = 0.1      # fallback polling (agar event fail ho)
-AC_SEND_GAP = 0.2           # comments ke beech gap
-AC_BATCH_LIMIT = 3          # ek check me max 3 posts (fast)
-AC_PING_INTERVAL = 8        # connection warm
+AC_EVENT_MODE = True
+AC_POLL_INTERVAL = 0.1
+AC_SEND_GAP = 0.2
+AC_BATCH_LIMIT = 3
+AC_PING_INTERVAL = 8
 
 # ═══════════════════════════════════════════════
 # DATABASE SETUP
@@ -81,10 +81,7 @@ auto_comment_defaults = [
     "Beautiful post 🌸",
     "Superb 💯",
 ]
-# key = (owner_id, channel_id)
-# value = {"channel_link", "message", "last_seen_id", "started_at", "owner_id", "channel_id", "entity", "handler"}
 auto_comment_channels = {}
-# key = (owner_id, channel_id) -> asyncio.Task
 auto_comment_tasks = {}
 
 async def _safe_disconnect(cl):
@@ -117,7 +114,6 @@ async def kill_userbot(owner_id: int, remove_session: bool = True):
     for key in list(auto_comment_channels.keys()):
         if key[0] == owner_id:
             info = auto_comment_channels.pop(key, None)
-            # event handler remove karo
             if info and info.get("handler"):
                 try: cl.remove_event_handler(info["handler"])
                 except: pass
@@ -250,6 +246,7 @@ async def help_cmd(event):
         "⏰ **sᴄʜᴇᴅᴜʟᴇʀ:**\n"
         "▸ `.scdl` — Message schedule karein\n"
         "▸ `.scdlch` — Channel post pe comment schedule karein\n"
+        "▸ `.schedule` — **Reply karke schedule (long message)**\n"
         "▸ `.schedules` — Pending list\n"
         "▸ `.cancelschedule` — Cancel karein\n\n"
         "💬 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ:**\n"
@@ -427,6 +424,113 @@ async def schedulech_cmd(event):
     confirm_msg = await event.reply(f"✅ **CHANNEL COMMENT SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n📢 `{cname}`\n🕐 `{doc['scheduled_short']}`\n⏳ `{h}h {m2}m {s}s`\n📝 {preview}", parse_mode='markdown')
     await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
 
+# ═══════════════ NAYA: REPLY-BASED SCHEDULE (LONG MESSAGE) ═══════════════
+async def schedule_reply_cmd(event):
+    """
+    .schedule <date> <time> <target>
+    Kisi bhi message ko reply karke yeh command do.
+    Reply wala message EXACT (jaisa likha, waisa hi) schedule ho jayega.
+    """
+    cli = user_bots.get(event.sender_id)
+    if not cli:
+        return await event.reply("❌ Pehle `/login` karo.")
+
+    # Reply check
+    if not event.is_reply:
+        return await event.reply(
+            "❌ **Kisi message ko reply karke yeh command do.**\n\n"
+            "**Format:** `.schedule <date> <time> <target>`\n"
+            "**Example:** `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`",
+            parse_mode='markdown'
+        )
+
+    args = get_args(event.message).strip()
+    if not args:
+        return await event.reply(
+            "❌ **Format:** `.schedule <date> <time> <target>`\n"
+            "**Example:** `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`",
+            parse_mode='markdown'
+        )
+
+    # Args parse: date time [AM/PM] target
+    parts = args.split()
+    if len(parts) < 2:
+        return await event.reply("❌ Date aur time dono chahiye.")
+    date_str = parts[0]
+    time_str = parts[1]
+    consumed = 2
+    if len(parts) >= 3 and parts[2].upper() in ("AM", "PM"):
+        time_str += f" {parts[2].upper()}"
+        consumed = 3
+    if len(parts) <= consumed:
+        return await event.reply("❌ Target (channel/username) bhi chahiye.\nExample: `.schedule 2026-11-17 02:30:00 PM @The_ECLSE`")
+    target_str = parts[consumed]
+
+    # Time parse
+    try:
+        sched_ts = _parse_schedule_time(date_str, time_str).timestamp()
+        if sched_ts <= time.time():
+            raise Exception("Time past me hai.")
+    except Exception as e:
+        return await event.reply(f"❌ `{str(e)[:120]}`")
+
+    # Reply message ko EXACT copy karo (text + formatting + line gaps)
+    rm = await event.get_reply_message()
+    if not rm:
+        return await event.reply("❌ Reply message nahi mila.")
+
+    msg_text = (rm.message or "").strip() if rm.message else ""
+    # Agar text nahi hai to caption (media) use karo
+    if not msg_text and getattr(rm, 'media', None) and getattr(rm, 'text', None):
+        msg_text = rm.text.strip()
+    if not msg_text:
+        return await event.reply("❌ Reply message me koi text nahi hai.")
+
+    # Target resolve
+    try:
+        if target_str.startswith("@") or target_str.startswith("http"):
+            uname = target_str.split("/")[-1].lstrip("@")
+            ent = await cli.get_entity(uname)
+        elif target_str.startswith("-") or target_str.isdigit():
+            ent = await cli.get_entity(int(target_str))
+        else:
+            ent = await cli.get_entity(target_str)
+        target_id = ent.id
+        tname = getattr(ent, 'first_name', getattr(ent, 'title', str(target_id)))
+    except Exception as e:
+        return await event.reply(f"❌ Target not found: `{str(e)[:120]}`")
+
+    # Schedule doc (raw text exactly as-is)
+    doc = {
+        "_id": str(ObjectId()),
+        "owner_id": event.sender_id,
+        "target_id": target_id,
+        "text": msg_text,                  # EXACT text (line gaps, formatting sab preserved)
+        "reply_to_msg_id": None,
+        "comment_to": None,
+        "scheduled_ts": sched_ts,
+        "scheduled_short": _fmt_ist_12h(sched_ts),
+        "scheduled_str": _fmt_ist_full(sched_ts),
+        "status": "pending",
+        "created_at": time.time(),
+        "source": "reply_schedule",        # track ke liye
+    }
+    await sched_col.insert_one(doc)
+    asyncio.create_task(_scheduler_runner(cli, doc))
+
+    eta = int(sched_ts - time.time()); h, rem = divmod(eta, 3600); m, s = divmod(rem, 60)
+    preview = msg_text[:120] + ("..." if len(msg_text) > 120 else "")
+    confirm_msg = await event.reply(
+        f"✅ **REPLY SCHEDULED!**\n"
+        f"🆔 `{doc['_id'][:8]}`\n"
+        f"🎯 `{tname}`\n"
+        f"🕐 `{doc['scheduled_short']}`\n"
+        f"⏳ `{h}h {m}m {s}s`\n"
+        f"📝 {preview}",
+        parse_mode='markdown'
+    )
+    await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
+
 async def schedules_cmd(event):
     cursor = sched_col.find({"owner_id": event.sender_id, "status": "pending"}).sort("scheduled_ts", 1)
     rows = await cursor.to_list(length=50)
@@ -470,13 +574,6 @@ async def sync_cmd(event):
 # AUTO COMMENT CORE (SUPERFAST: EVENT + POLLING FALLBACK)
 # ═══════════════════════════════════════════════
 async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
-    """
-    SUPERFAST:
-    - events.NewMessage (push) = instant
-    - + polling fallback (0.2s) = backup
-    - connection pre-warm
-    - cached entity
-    """
     key = (owner_id, channel_id)
     cli = user_bots.get(owner_id)
     if not cli:
@@ -485,7 +582,6 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
         auto_comment_tasks.pop(key, None)
         return
 
-    # Entity EK BAAR resolve karo
     chan_entity = None
     try:
         chan_entity = await cli.get_entity(channel_id)
@@ -496,7 +592,6 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
         auto_comment_tasks.pop(key, None)
         return
 
-    # Pehli baar: latest post id save karo
     state = auto_comment_channels.get(key, {})
     if state.get("last_seen_id") is None:
         try:
@@ -506,7 +601,6 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
             state["last_seen_id"] = 0
         auto_comment_channels[key] = state
 
-    # Connection PRE-WARM
     async def _keep_alive():
         while key in auto_comment_channels:
             try: await cli(PingRequest(ping_id=random.randint(1, 10**9)))
@@ -514,12 +608,10 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
             await asyncio.sleep(AC_PING_INTERVAL)
     asyncio.create_task(_keep_alive())
 
-    # ── EVENT HANDLER (INSTANT PUSH) ──
     async def _on_new_post(event):
         if key not in auto_comment_channels: return
         msg = event.message
         if msg.id <= auto_comment_channels[key].get("last_seen_id", 0): return
-        # Channel post filter: broadcast channel ya megagroup ka post
         if not getattr(msg, 'post', False) and not getattr(msg, 'from_id', None): return
         
         text = msg_to_send or random.choice(auto_comment_defaults)
@@ -535,12 +627,10 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
     cli.add_event_handler(handler, events.NewMessage(chats=chan_entity))
     auto_comment_channels[key]["handler"] = handler
 
-    log.info(f"⚡ autocomment SUPERFAST user={owner_id} {channel_link} (event + {AC_POLL_INTERVAL}s fallback)")
+    log.info(f"⚡ autocomment SUPERFAST user={owner_id} {channel_link}")
 
-    # ── POLLING FALLBACK (backup) ──
     while True:
         if key not in auto_comment_channels:
-            # cleanup event handler
             try: cli.remove_event_handler(handler)
             except: pass
             return
@@ -821,6 +911,8 @@ async def main():
     # ── GLOBAL COMMANDS ──
     bot.add_event_handler(schedule_cmd, events.NewMessage(pattern=r"^[./]scdl(?:\s|$)"))
     bot.add_event_handler(schedulech_cmd, events.NewMessage(pattern=r"^[./]scdlch(?:\s|$)"))
+    # ── NAYA: reply-based schedule ──
+    bot.add_event_handler(schedule_reply_cmd, events.NewMessage(pattern=r"^[./]schedule(?:\s|$)"))
     bot.add_event_handler(schedules_cmd, events.NewMessage(pattern=r"^[./]schedules$"))
     bot.add_event_handler(cancelschedule_cmd, events.NewMessage(pattern=r"^[./]cancelschedule(?:\s|$)"))
     bot.add_event_handler(alive_cmd, events.NewMessage(pattern=r"^[./]alive$"))
