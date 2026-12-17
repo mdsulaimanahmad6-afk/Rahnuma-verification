@@ -69,7 +69,7 @@ bot: TelegramClient = None
 user_bots: dict[int, TelegramClient] = {}
 _TEMP_CLIENTS: dict[str, TelegramClient] = {}
 _login_steps: dict[int, str] = {} 
-PING_OFFSET = 0.088
+PING_OFFSET = 0.087
 
 # ═══════════════ AUTO COMMENT GLOBALS ═══════════════
 auto_comment_defaults = [
