@@ -69,7 +69,7 @@ bot: TelegramClient = None
 user_bots: dict[int, TelegramClient] = {}
 _TEMP_CLIENTS: dict[str, TelegramClient] = {}
 _login_steps: dict[int, str] = {} 
-PING_OFFSET = 0.086
+PING_OFFSET = 0.088
 
 # ═══════════════ AUTO COMMENT GLOBALS ═══════════════
 auto_comment_defaults = [
@@ -83,6 +83,19 @@ auto_comment_defaults = [
 ]
 auto_comment_channels = {}
 auto_comment_tasks = {}
+
+# ═══════════════ AUTO COMMENT SPAM (INTERVAL) GLOBALS ═══════════════
+auto_comment_spam_channels = {}
+auto_comment_spam_tasks = {}
+auto_comment_spam_defaults = [
+    "Nice post! ❤️",
+    "Great content 🔥",
+    "Awesome share 👍",
+    "Loved this 😍",
+    "Keep it up ✨",
+    "Beautiful post 🌸",
+    "Superb 💯",
+]
 
 async def _safe_disconnect(cl):
     try: await cl.disconnect()
@@ -118,6 +131,11 @@ async def kill_userbot(owner_id: int, remove_session: bool = True):
                 try: cl.remove_event_handler(info["handler"])
                 except: pass
             t = auto_comment_tasks.pop(key, None)
+            if t: t.cancel()
+    for key in list(auto_comment_spam_channels.keys()):
+        if key[0] == owner_id:
+            auto_comment_spam_channels.pop(key, None)
+            t = auto_comment_spam_tasks.pop(key, None)
             if t: t.cancel()
 
 async def restore_all_userbots():
@@ -253,6 +271,11 @@ async def help_cmd(event):
         "▸ `.autocomment` — Channel auto comment start\n"
         "▸ `.stopautocomment` — Band karein\n"
         "▸ `.autocommentlist` — List dekhein\n\n"
+        "🔁 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ sᴘᴀᴍ (interval):**\n"
+        "▸ `.autocomment set <link> <sec> [msg]` — Har X sec me msg\n"
+        "▸ `.autocomment stop <link>` — Band karein\n"
+        "▸ `.autocomment stop all` — Sab band\n"
+        "▸ `.autocomment list` — List dekhein\n\n"
     )
     if event.sender_id == OWNER_ID:
         text += (
@@ -424,7 +447,7 @@ async def schedulech_cmd(event):
     confirm_msg = await event.reply(f"✅ **CHANNEL COMMENT SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n📢 `{cname}`\n🕐 `{doc['scheduled_short']}`\n⏳ `{h}h {m2}m {s}s`\n📝 {preview}", parse_mode='markdown')
     await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
 
-# ═══════════════ NAYA: REPLY-BASED SCHEDULE (USERNAME + ID DONO) ═══════════════
+# ═══════════════ REPLY-BASED SCHEDULE ═══════════════
 async def schedule_reply_cmd(event):
     cli = user_bots.get(event.sender_id)
     if not cli:
@@ -474,7 +497,6 @@ async def schedule_reply_cmd(event):
     if not msg_text:
         return await event.reply("❌ Reply message me koi text nahi hai.")
 
-    # ═══ TARGET RESOLVE (username + ID) ═══
     target_id = None
     tname = "Unknown"
     clean_target = target_str.strip()
@@ -528,7 +550,6 @@ async def schedule_reply_cmd(event):
             parse_mode='markdown'
         )
 
-    # ═══ SCHEDULE SAVE ═══
     doc = {
         "_id": str(ObjectId()),
         "owner_id": event.sender_id,
@@ -600,7 +621,7 @@ async def sync_cmd(event):
     except Exception as e: await msg.edit(f"❌ Failed: `{str(e)[:100]}`")
 
 # ═══════════════════════════════════════════════
-# AUTO COMMENT CORE (SUPERFAST)
+# AUTO COMMENT CORE (NEW POST DETECTION)
 # ═══════════════════════════════════════════════
 async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
     key = (owner_id, channel_id)
@@ -837,6 +858,203 @@ async def autocommentlist_cmd(event):
     await event.reply(txt, parse_mode='markdown')
 
 # ═══════════════════════════════════════════════
+# AUTO COMMENT SPAM (INTERVAL BASED) — NEW
+# ═══════════════════════════════════════════════
+async def _autocomment_spam_worker(owner_id, channel_id, channel_link, interval, msg_to_send):
+    key = (owner_id, channel_id)
+    cli = user_bots.get(owner_id)
+    if not cli:
+        log.error(f"autocomment spam: userbot {owner_id} not connected")
+        auto_comment_spam_channels.pop(key, None)
+        auto_comment_spam_tasks.pop(key, None)
+        return
+
+    chan_entity = None
+    try:
+        chan_entity = await cli.get_entity(channel_id)
+        auto_comment_spam_channels[key]["entity"] = chan_entity
+    except Exception as e:
+        log.error(f"autocomment spam: cannot fetch channel {channel_id}: {e}")
+        auto_comment_spam_channels.pop(key, None)
+        auto_comment_spam_tasks.pop(key, None)
+        return
+
+    log.info(f"⚡ autocomment SPAM started user={owner_id} {channel_link} interval={interval}s")
+
+    while True:
+        if key not in auto_comment_spam_channels:
+            return
+        try:
+            await asyncio.sleep(interval)
+            if key not in auto_comment_spam_channels:
+                return
+
+            text = msg_to_send or random.choice(auto_comment_spam_defaults)
+            try:
+                t0 = time.time()
+                await cli.send_message(chan_entity, text)
+                log.info(f"⚡ SPAM sent to {channel_link} in {(time.time()-t0)*1000:.0f}ms")
+            except Exception as e:
+                log.warning(f"spam send fail: {e}")
+
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            log.warning(f"autocomment spam loop error: {e}")
+            await asyncio.sleep(1)
+
+
+async def autocomment_set_cmd(event):
+    uid = event.sender_id
+    cli = user_bots.get(uid)
+    if not cli:
+        await event.reply("❌ Pehle `/login` karo (bot DM me).")
+        return
+
+    raw = get_args(event.message).strip()
+    if not raw:
+        await event.reply(
+            "**💬 Auto Comment SPAM (Interval Based)**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "`.autocomment set <channel_link> <seconds>` — default random\n"
+            "`.autocomment set <channel_link> <seconds> <message>` — custom\n"
+            "`.autocomment stop <channel_link>` — band karo\n"
+            "`.autocomment stop all` — sab band\n"
+            "`.autocomment list` — list dekho\n\n"
+            "⚡ Har X second me ek message jayega channel/group me\n"
+            "⚠️ Userbot ko us channel/group me member hona chahiye",
+            parse_mode='markdown'
+        )
+        return
+
+    parts = raw.split(" ", 1)
+    subcmd = parts[0].strip().lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if subcmd == "stop":
+        if not rest:
+            await event.reply("❌ Usage: `.autocomment stop <channel_link>` ya `.autocomment stop all`")
+            return
+        if rest.lower() == "all":
+            stopped = 0
+            for key in list(auto_comment_spam_channels.keys()):
+                if key[0] == uid:
+                    auto_comment_spam_channels.pop(key, None)
+                    t = auto_comment_spam_tasks.pop(key, None)
+                    if t:
+                        t.cancel()
+                    stopped += 1
+            await event.reply(f"✅ **{stopped} spam monitor(s) stopped.**")
+            return
+
+        m = re.search(r't\.me/(?:s/)?([A-Za-z0-9_]+)', rest)
+        if not m:
+            await event.reply("❌ Invalid link.")
+            return
+        uname = m.group(1)
+        try:
+            chan = await cli.get_entity(uname)
+        except Exception as e:
+            await event.reply(f"❌ Resolve failed: `{str(e)[:150]}`", parse_mode='markdown')
+            return
+        key = (uid, chan.id)
+        if key not in auto_comment_spam_channels:
+            await event.reply(f"⚠️ `{uname}` aapke spam monitor me nahi hai.")
+            return
+        auto_comment_spam_channels.pop(key, None)
+        t = auto_comment_spam_tasks.pop(key, None)
+        if t:
+            t.cancel()
+        await event.reply(f"✅ **Stopped spam:** `{uname}`", parse_mode='markdown')
+        return
+
+    if subcmd == "list":
+        keys = [k for k in auto_comment_spam_channels.keys() if k[0] == uid]
+        if not keys:
+            await event.reply("📭 Aapka koi spam monitor nahi ho raha.")
+            return
+        txt = f"💬 **Your Spam List ({len(keys)})**\n" + "═" * 25 + "\n\n"
+        for i, k in enumerate(keys, 1):
+            info = auto_comment_spam_channels[k]
+            link = info.get("channel_link", str(k[1]))
+            msg = info.get("message")
+            iv = info.get("interval", 0)
+            mp = f"`{msg[:40]}`" if msg else "Default random"
+            txt += f"{i}. {link}\n   ⏱ `{iv}s` | 💬 {mp}\n   🆔 `{k[1]}`\n\n"
+        await event.reply(txt, parse_mode='markdown')
+        return
+
+    if subcmd != "set":
+        await event.reply("❌ Unknown subcommand. Use `.autocomment set <link> <seconds> [message]`")
+        return
+
+    if not rest:
+        await event.reply("❌ Format: `.autocomment set <channel_link> <seconds> [message]`")
+        return
+
+    set_parts = rest.split(" ", 1)
+    link = set_parts[0].strip()
+    after_link = set_parts[1].strip() if len(set_parts) > 1 else ""
+    if not after_link:
+        await event.reply("❌ Seconds bhi do. Format: `.autocomment set <link> <seconds> [message]`")
+        return
+
+    after_parts = after_link.split(" ", 1)
+    try:
+        interval = int(after_parts[0])
+        if interval < 1:
+            raise ValueError("Interval >= 1 hona chahiye")
+    except ValueError:
+        await event.reply("❌ Seconds ek positive integer hona chahiye.")
+        return
+
+    custom_msg = after_parts[1].strip() if len(after_parts) > 1 and after_parts[1].strip() else None
+
+    m = re.search(r't\.me/(?:s/)?([A-Za-z0-9_]+)', link)
+    if not m:
+        await event.reply("❌ Invalid channel link. Example: `https://t.me/mychannel`", parse_mode='markdown')
+        return
+    uname = m.group(1)
+
+    try:
+        chan = await cli.get_entity(uname)
+    except Exception as e:
+        await event.reply(f"❌ Channel resolve failed: `{str(e)[:150]}`", parse_mode='markdown')
+        return
+
+    chan_id = chan.id
+    key = (uid, chan_id)
+    if key in auto_comment_spam_channels:
+        await event.reply(
+            f"⚠️ Already spamming: `{uname}`\nPehle `.autocomment stop {link}` karo.",
+            parse_mode='markdown'
+        )
+        return
+
+    auto_comment_spam_channels[key] = {
+        "channel_link": f"https://t.me/{uname}",
+        "message": custom_msg,
+        "interval": interval,
+        "started_at": time.time(),
+        "owner_id": uid,
+        "channel_id": chan_id,
+        "entity": chan,
+    }
+    task = asyncio.create_task(_autocomment_spam_worker(uid, chan_id, f"https://t.me/{uname}", interval, custom_msg))
+    auto_comment_spam_tasks[key] = task
+
+    msg_preview = custom_msg if custom_msg else f"Default random ({len(auto_comment_spam_defaults)} options)"
+    await event.reply(
+        f"✅ **Auto Comment SPAM Started**\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"📢 Channel: `{uname}`\n"
+        f"⏱ Interval: `{interval}s`\n"
+        f"💬 Message: {msg_preview}\n\n"
+        f"Band karne ke liye: `.autocomment stop {link}`",
+        parse_mode='markdown'
+    )
+
+# ═══════════════════════════════════════════════
 # OWNER COMMANDS
 # ═══════════════════════════════════════════════
 async def users_cmd(event):
@@ -906,7 +1124,8 @@ async def stats_cmd(event):
         f"📊 **Bot Stats**\n\n"
         f"👥 Users: `{total_u}` (Online: `{online}`)\n"
         f"⏰ Pending Schedules: `{total_s}`\n"
-        f"💬 AutoComment (all users): `{len(auto_comment_channels)}`"
+        f"💬 AutoComment (all users): `{len(auto_comment_channels)}`\n"
+        f"🔁 AutoComment Spam (all users): `{len(auto_comment_spam_channels)}`"
     )
 
 # ═══════════════════════════════════════════════
@@ -945,6 +1164,10 @@ async def main():
     bot.add_event_handler(cancelschedule_cmd, events.NewMessage(pattern=r"^[./]cancelschedule(?:\s|$)"))
     bot.add_event_handler(alive_cmd, events.NewMessage(pattern=r"^[./]alive$"))
     bot.add_event_handler(sync_cmd, events.NewMessage(pattern=r"^[./]sync$"))
+
+    # ── AUTO COMMENT SPAM (INTERVAL) — MUST BE REGISTERED FIRST ──
+    bot.add_event_handler(autocomment_set_cmd, events.NewMessage(pattern=r"^[./]autocomment\s+set(?:\s|$)"))
+    bot.add_event_handler(autocomment_set_cmd, events.NewMessage(pattern=r"^[./]autocomment\s+(?:stop|list)(?:\s|$)"))
 
     # ── AUTO COMMENT COMMANDS (GLOBAL) ──
     bot.add_event_handler(autocomment_cmd, events.NewMessage(pattern=r"^[./]autocomment(?:\s|$)"))
