@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 from bson import ObjectId
 from dotenv import load_dotenv
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.errors import (
     PhoneCodeInvalidError, PhoneCodeExpiredError, SessionPasswordNeededError,
@@ -31,25 +31,27 @@ PORT = int(os.getenv("PORT", 8080))
 IST_TZ = ZoneInfo("Asia/Kolkata")
 START_MEDIA = "https://files.catbox.moe/35bl05.mp4"
 
-# ═══════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════
+# ═══════════════════ AUTO COMMENT TUNING (SUPERFAST) ═══════════════════
 AC_EVENT_MODE = True
 AC_POLL_INTERVAL = 0.1
 AC_SEND_GAP = 0.2
 AC_BATCH_LIMIT = 3
 AC_PING_INTERVAL = 8
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # DATABASE SETUP
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 db_client = None
 users_col = None
 sessions_col = None
 sched_col = None
 pending_col = None
 blocked_col = None
+approvals_col = None
+blocked_cmds_col = None
 
 async def init_mongo():
-    global db_client, users_col, sessions_col, sched_col, pending_col, blocked_col
+    global db_client, users_col, sessions_col, sched_col, pending_col, blocked_col, approvals_col, blocked_cmds_col
     db_client = AsyncIOMotorClient(MONGO_URI)
     db = db_client["schedule_x_bot"]
     users_col = db["users"]
@@ -57,21 +59,26 @@ async def init_mongo():
     sched_col = db["schedules"]
     pending_col = db["pending_logins"]
     blocked_col = db["blocked"]
-    
+    approvals_col = db["approvals"]
+    blocked_cmds_col = db["blocked_cmds"]
+
     await users_col.create_index("owner_id", unique=True)
     await sessions_col.create_index("owner_id", unique=True)
     await sched_col.create_index([("owner_id", 1), ("status", 1)])
+    await approvals_col.create_index("owner_id", unique=True)
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # GLOBALS & USERBOT MANAGER
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 bot: TelegramClient = None
 user_bots: dict[int, TelegramClient] = {}
 _TEMP_CLIENTS: dict[str, TelegramClient] = {}
-_login_steps: dict[int, str] = {} 
+_login_steps: dict[int, str] = {}
 PING_OFFSET = 0.088
+# cache of blocked commands (lowercase)
+_blocked_cmds: set[str] = set()
 
-# ═══════════════ AUTO COMMENT GLOBALS ═══════════════
+# ═══════════════════ AUTO COMMENT GLOBALS ═══════════════════
 auto_comment_defaults = [
     "Nice post! ❤️",
     "Great content 🔥",
@@ -84,7 +91,7 @@ auto_comment_defaults = [
 auto_comment_channels = {}
 auto_comment_tasks = {}
 
-# ═══════════════ AUTO COMMENT SPAM (INTERVAL) GLOBALS ═══════════════
+# ═══════════════════ AUTO COMMENT SPAM (INTERVAL) GLOBALS ═══════════════════
 auto_comment_spam_channels = {}
 auto_comment_spam_tasks = {}
 auto_comment_spam_defaults = [
@@ -143,16 +150,16 @@ async def restore_all_userbots():
     async for u in cursor:
         await spawn_userbot(u["owner_id"])
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # SCHEDULER CORE
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 def _fmt_ist_12h(ts: float) -> str: return datetime.fromtimestamp(ts, IST_TZ).strftime("%I:%M:%S %p IST")
 def _fmt_ist_full(ts: float) -> str: return datetime.fromtimestamp(ts, IST_TZ).strftime("%d %b %Y, %I:%M:%S %p IST")
 
 async def _scheduler_runner(cl: TelegramClient, doc: dict):
     try:
         target_ts = float(doc["scheduled_ts"])
-        fire_ts = target_ts - PING_OFFSET 
+        fire_ts = target_ts - PING_OFFSET
         while True:
             diff = fire_ts - time.time()
             if diff <= 2.0: break
@@ -180,9 +187,9 @@ async def _scheduler_runner(cl: TelegramClient, doc: dict):
                     try: await cl.send_message(target, send_text, reply_to=reply_to)
                     except: await cl.send_message(target, send_text)
                 else: await cl.send_message(target, send_text)
-                
+
                 await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"status": "sent", "sent_at": time.time()}})
-                
+
                 if fresh.get("confirm_chat_id") and fresh.get("confirm_msg_id"):
                     try: await bot.delete_messages(int(fresh["confirm_chat_id"]), [int(fresh["confirm_msg_id"])])
                     except: pass
@@ -197,9 +204,9 @@ async def _scheduler_runner(cl: TelegramClient, doc: dict):
         asyncio.create_task(_real_send())
     except Exception as e: log.error(f"runner error: {e}")
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # HELPERS
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 def get_args(m) -> str:
     if not m or not m.message: return ""
     p = m.message.split(None, 1)
@@ -225,67 +232,219 @@ def _parse_schedule_time(date_str: str, time_str: str):
     if dt_time is None: raise ValueError("Time format galat hai.")
     return dt_date.replace(hour=dt_time.hour, minute=dt_time.minute, second=dt_time.second, tzinfo=IST_TZ)
 
-# ═══════════════════════════════════════════════
+async def _resolve_user_id(raw: str) -> int | None:
+    """Accept numeric ID, @username, or t.me link — return owner_id (bot user id) or tg_id."""
+    s = raw.strip()
+    if "t.me/" in s:
+        s = s.split("t.me/")[-1].split("/")[0]
+    s = s.lstrip("@")
+    if s.lstrip("-").isdigit():
+        return int(s)
+    # username lookup in DB
+    u = await users_col.find_one({"username": s.lower()})
+    if u: return int(u["owner_id"])
+    # try telegram lookup via bot
+    try:
+        ent = await bot.get_entity(s)
+        u = await users_col.find_one({"tg_id": ent.id})
+        if u: return int(u["owner_id"])
+    except: pass
+    return None
+
+def _cmd_key(text: str) -> str:
+    """Return lowercase command token e.g. '.autocomment' or '/block'."""
+    t = (text or "").strip()
+    p = t.split(None, 1)
+    if not p: return ""
+    return p[0].lower()
+
+# ═══════════════════════════════════════════════════════════════════════
+# APPROVAL SYSTEM
+# ═══════════════════════════════════════════════════════════════════════
+APPROVAL_PENDING_TEXT = (
+    "⏳ **APPROVAL PENDING**\n"
+    "━━━━━━━━━━━━━━━━━━━━━\n\n"
+    "Your login request has been sent to the owner...\n"
+    "Your bot will start as soon as the owner approves it☺️\n\n"
+    "🕐 Please wait a little😌\n"
+    "Jazakumullahu khairan kaseera🌸"
+)
+
+async def _send_approval_request(uid: int, cli: TelegramClient, event):
+    """Called after OTP/2FA success. Sends approval card to owner, keeps session in temp."""
+    me = await cli.get_me()
+    sess_str = cli.session.save()
+    now_str = datetime.now(IST_TZ).strftime("%d %b %Y, %I:%M %p")
+
+    # save pending approval (session kept here, not activated yet)
+    await approvals_col.update_one(
+        {"owner_id": uid},
+        {"$set": {
+            "owner_id": uid,
+            "phone": me.phone,
+            "tg_id": me.id,
+            "first_name": me.first_name or "Unknown",
+            "username": (me.username or "").lower(),
+            "session_str": sess_str,
+            "requested_at": time.time(),
+            "status": "pending",
+        }},
+        upsert=True
+    )
+    _login_steps.pop(uid, None)
+    _TEMP_CLIENTS.pop(uid, None)
+    await pending_col.delete_one({"owner_id": uid})
+
+    user_display = me.first_name or "Unknown"
+    if getattr(me, "last_name", None):
+        user_display += f" {me.last_name}"
+    uname = f"@{me.username}" if me.username else "None"
+
+    owner_text = (
+        "🔔 **NEW LOGIN REQUEST**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"👤 Name: **{user_display}**\n"
+        f"🆔 TG ID: `{me.id}`\n"
+        f"🎃 Username: {uname}\n"
+        f"📱 Phone: `{me.phone}`\n"
+        f"🕐 Time: {now_str}\n\n"
+        "⚡ Approve karne par bot start hoga"
+    )
+    buttons = [
+        [Button.inline("✅ Approve", data=f"appr_yes:{uid}".encode())],
+        [Button.inline("❌ Reject", data=f"appr_no:{uid}".encode())],
+    ]
+    try:
+        await bot.send_message(OWNER_ID, owner_text, buttons=buttons, parse_mode="markdown")
+    except Exception as e:
+        log.error(f"approval msg send fail: {e}")
+
+    await event.reply(APPROVAL_PENDING_TEXT, parse_mode="markdown")
+
+async def _handle_approval_callback(cb):
+    """Owner clicks Approve/Reject."""
+    if cb.sender_id != OWNER_ID:
+        return await cb.answer("❌ Sirf owner ye kar sakta hai!", alert=True)
+
+    data = cb.data.decode()
+    action, uid_s = data.split(":", 1)
+    uid = int(uid_s)
+
+    rec = await approvals_col.find_one({"owner_id": uid})
+    if not rec or rec.get("status") != "pending":
+        return await cb.answer("⚠️ Already processed or expired.", alert=True)
+
+    if action == "appr_no":
+        await approvals_col.update_one({"owner_id": uid}, {"$set": {"status": "rejected"}})
+        await cb.edit(f"❌ **Rejected** login for `{uid}`", parse_mode="markdown")
+        await cb.answer("Rejected")
+        try:
+            await bot.send_message(uid, "❌ **Login request rejected by owner.**")
+        except: pass
+        return
+
+    # APPROVE
+    await approvals_col.update_one({"owner_id": uid}, {"$set": {"status": "approved", "approved_at": time.time()}})
+
+    # activate user
+    await users_col.update_one(
+        {"owner_id": uid},
+        {"$set": {
+            "owner_id": uid, "phone": rec["phone"], "tg_id": rec["tg_id"],
+            "first_name": rec["first_name"], "username": rec.get("username", ""),
+            "active": True, "logged_in_at": time.time()
+        }},
+        upsert=True
+    )
+    await sessions_col.update_one(
+        {"owner_id": uid},
+        {"$set": {"owner_id": uid, "session_str": rec["session_str"]}},
+        upsert=True
+    )
+    await spawn_userbot(uid)
+    await approvals_col.delete_one({"owner_id": uid})
+
+    await cb.edit(f"✅ **Approved** login for `{uid}` — bot started!", parse_mode="markdown")
+    await cb.answer("Approved")
+    try:
+        await bot.send_message(
+            uid,
+            f"🎉 **USERBOT ACTIVE!**\n👤 `{rec['first_name']}`\n🆔 `{rec['tg_id']}`\n\n"
+            "Test karne ke liye `.alive` bhejo.",
+            parse_mode="markdown"
+        )
+    except: pass
+
+# ═══════════════════════════════════════════════════════════════════════
 # USER COMMANDS
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 async def start_cmd(event):
     uid = event.sender_id
     u = await users_col.find_one({"owner_id": uid})
     if u and u.get("active"):
-        caption = ("✅ **ᴜꜱᴇʀʙᴏᴛ ᴀʟʀᴇᴀᴅʏ ʟᴏɢɢᴇᴅ ɪɴ!**\n"
-                   "━━━━━━━━━━━━━━━━━━━━\n\n"
-                   "**🔹 ᴀᴠᴀɪʟᴀʙʟᴇ ᴄᴏᴍᴍᴀɴᴅs**\n"
-                   "• `/help` — ʜᴇʟᴘ ᴍᴇɴᴜ\n"
-                   "• `/status` — ʟᴏɢɪɴ sᴛᴀᴛᴜs\n"
-                   "• `/logout` — ʟᴏɢᴏᴜᴛ\n\n"
-                   "━━━━━━━━━━━━━━━━━━━━\n"
-                   "✨ **ᴘᴏᴡᴇʀᴇᴅ ʙʏ sᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ** 😎")
+        caption = (
+            "✅ **ᴜꜱᴇʀʙᴏᴛ ᴀᴄᴛɪᴠᴀᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟ!**\n"
+            "────────────────────\n\n"
+            "🔹 ᴀᴠᴀɪʟᴀʙʟᴇ ᴄᴏᴍᴍᴀɴᴅs\n"
+            "• `/help` — ʜᴇʟᴘ ᴍᴇɴᴜ\n"
+            "• `/status` — ʟᴏɢɪɴ sᴛᴀᴛᴜs\n"
+            "• `/logout` — ʟᴏɢᴏᴜᴛ\n\n"
+            "────────────────────\n"
+            "✨ ᴇɴᴊᴏʏ ʏᴏᴜʀ sᴍᴀʀᴛ ꜱᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ 😎"
+        )
     else:
-        caption = ("🎉 ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ sᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ 🎉\n"
-                   "━━━━━━━━━━━━━━━━━━━━\n\n"
-                   "🛑 ʟᴏɢɪɴ sᴛᴇᴘs:\n\n"
-                   "🔷  sᴇɴᴅ /ʟᴏɢɪɴ\n\n"
-                   "🔷  sᴇɴᴅ ᴘʜᴏɴᴇ ɴᴜᴍʙᴇʀ (ᴡɪᴛʜ ᴄᴏᴜɴᴛʀʏ ᴄᴏᴅᴇ)\n\n"
-                   "🔷  sᴇɴᴅ ᴏᴛᴘ\n\n"
-                   "🔷  sᴇɴᴅ 𝟸ꜰᴀ ᴘᴀssᴡᴏʀᴅ (ɪꜰ ᴇɴᴀʙʟᴇᴅ)\n\n"
-                   "━━━━━━━━━━━━━━━━━━━━\n"
-                   "🔐 ʟᴏɢɪɴ? ᴛᴏʜ: /ʟᴏɢɪɴ")
+        caption = (
+            "🎉 ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ sᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ 🎉\n"
+            "────────────────────\n\n"
+            "🛠 ʟᴏɢɪɴ sᴛᴇᴘs:\n\n"
+            "🔹  sᴇɴᴅ /ʟᴏɢɪɴ\n\n"
+            "🔹  sᴇɴᴅ ᴘʜᴏɴᴇ ɴᴜᴍʙᴇʀ (ᴡɪᴛʜ ᴄᴏᴜɴᴛʀʏ ᴄᴏᴅᴇ)\n\n"
+            "🔹  sᴇɴᴅ ᴏᴛᴘ\n\n"
+            "🔹  sᴇɴᴅ 𝟸ꜰᴀ ᴘᴀꜱꜱᴡᴏʀᴅ (ɪꜰ ᴇɴᴀʙʟᴇᴅ)\n\n"
+            "────────────────────\n"
+            "🔐 ʟᴏɢɪɴ? ᴛᴀᴘ: /ʟᴏɢɪɴ"
+        )
     try: await bot.send_file(event.chat_id, START_MEDIA, caption=caption, parse_mode='markdown')
     except: await event.reply(caption, parse_mode='markdown')
 
 async def help_cmd(event):
     text = (
-        "🛑 **sᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ ᴍᴇɴᴜ**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🛠 **sᴄʜᴇᴅᴜʟᴇʀ ʙᴏᴛ ʜᴇʟᴘ**\n"
+        "────────────────────\n\n"
         "🔐 **ᴀᴄᴄᴏᴜɴᴛ:**\n"
-        "▸ `/login` — Userbot login\n"
-        "▸ `/logout` — Userbot logout\n"
-        "▸ `/status` — Check login status\n\n"
-        "⏰ **sᴄʜᴇᴅᴜʟᴇʀ:**\n"
-        "▸ `.scdl` — Message schedule karein\n"
-        "▸ `.scdlch` — Channel post pe comment schedule karein\n"
-        "▸ `.schedule` — **Reply karke schedule (long message, username/ID)**\n"
-        "▸ `.schedules` — Pending list\n"
-        "▸ `.cancelschedule` — Cancel karein\n\n"
+        "▪ `/login` — Userbot login\n"
+        "▪ `/logout` — Userbot logout\n"
+        "▪ `/status` — Check login status\n\n"
+        "⏰ **sᴄʜᴇᴅᴜʟɪɴɢ:**\n"
+        "▪ `.scdl` — Message schedule karein\n"
+        "▪ `.scdlch` — Channel post pe comment schedule karein\n"
+        "▪ `.schedule` — **Reply karke schedule (long message, username/ID)**\n"
+        "▪ `.schedules` — Pending list\n"
+        "▪ `.cancelschedule` — Cancel karein\n\n"
         "💬 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ:**\n"
-        "▸ `.autocomment` — Channel auto comment start\n"
-        "▸ `.stopautocomment` — Band karein\n"
-        "▸ `.autocommentlist` — List dekhein\n\n"
-        "🔁 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ sᴘᴀᴍ (interval):**\n"
-        "▸ `.autocomment set <link> <sec> [msg]` — Har X sec me msg\n"
-        "▸ `.autocomment stop <link>` — Band karein\n"
-        "▸ `.autocomment stop all` — Sab band\n"
-        "▸ `.autocomment list` — List dekhein\n\n"
+        "▪ `.autocomment` — Channel auto comment start\n"
+        "▪ `.stopautocomment` — Band karein\n"
+        "▪ `.autocommentlist` — List dekhein\n\n"
+        "🔁 **ᴀᴜᴛᴏ ᴄᴏᴍᴍᴇɴᴛ ꜱᴘᴀᴍ (interval):**\n"
+        "▪ `.autocomment set <link> <sec> [msg]` — Har X sec me msg\n"
+        "▪ `.autocomment stop <link>` — Band karein\n"
+        "▪ `.autocomment stop all` — Sab band\n"
+        "▪ `.autocomment list` — List dekhein\n\n"
     )
     if event.sender_id == OWNER_ID:
         text += (
             "\n👑 **ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs:**\n"
-            "▸ `/users` — Total logins\n"
-            "▸ `/remove <id>` — Remove user\n"
-            "▸ `/block <id>` — Block user\n"
-            "▸ `/unblock <id>` — Unblock user\n"
-            "▸ `/broadcast <msg>` — Send to all\n"
-            "▸ `/stats` — Bot stats\n"
+            "▪ `/users` — Total logins\n"
+            "▪ `/remove <id|@user>` — Remove user\n"
+            "▪ `/block <id|@user>` — Block user\n"
+            "▪ `/unblock <id|@user>` — Unblock user\n"
+            "▪ `/blockcmd <command>` — Block a command globally\n"
+            "▪ `/unblockcmd <command>` — Unblock a command\n"
+            "▪ `/blockedcmds` — List blocked commands\n"
+            "▪ `/clearsession <id|@user>` — Clear one session\n"
+            "▪ `/clearsessions all` — Clear ALL sessions\n"
+            "▪ `/broadcast <msg>` — Send to all\n"
+            "▪ `/stats` — Bot stats\n"
         )
     await event.reply(text, parse_mode="markdown")
 
@@ -294,12 +453,15 @@ async def login_cmd(event):
     if await blocked_col.find_one({"owner_id": uid}): return await event.reply("🚫 Aap block ho.")
     u = await users_col.find_one({"owner_id": uid})
     if u and u.get("active"): return await event.reply("✅ Aap already logged in ho. Pehle `/logout` karo.")
+    ap = await approvals_col.find_one({"owner_id": uid, "status": "pending"})
+    if ap: return await event.reply("⏳ Aapka login request already pending hai. Owner ke approve karne ka wait karo.")
     await event.reply("📱 **Phone number bhejo** (country code ke saath)\nExample: `+919876543210`")
     _login_steps[uid] = "await_phone"
 
 async def logout_cmd(event):
     await kill_userbot(event.sender_id, remove_session=True)
     _login_steps.pop(event.sender_id, None)
+    await approvals_col.delete_one({"owner_id": event.sender_id})
     await event.reply("✅ **Logged Out!**")
 
 async def status_cmd(event):
@@ -323,7 +485,11 @@ async def login_flow(event):
             await cli.connect()
             sent = await cli.send_code_request(text)
             _TEMP_CLIENTS[uid] = cli
-            await pending_col.update_one({"owner_id": uid}, {"$set": {"phone": text, "phone_code_hash": sent.phone_code_hash, "created_at": time.time()}}, upsert=True)
+            await pending_col.update_one(
+                {"owner_id": uid},
+                {"$set": {"phone": text, "phone_code_hash": sent.phone_code_hash, "created_at": time.time()}},
+                upsert=True
+            )
             _login_steps[uid] = "await_otp"
             await event.reply("📨 **OTP BHEJA GAYA!**\n\nExample: `1 2 3 4 5`")
         except Exception as e:
@@ -337,7 +503,7 @@ async def login_flow(event):
         if not cli or not p_data: return await event.reply("❌ Session expire. `/login`")
         try:
             await cli.sign_in(phone=p_data["phone"], code=otp, phone_code_hash=p_data["phone_code_hash"])
-            await finalize_login(uid, cli, event)
+            await _send_approval_request(uid, cli, event)
         except SessionPasswordNeededError:
             _login_steps[uid] = "await_2fa"
             await event.reply("🔐 **Two-Step Verification Password Required!**")
@@ -349,31 +515,11 @@ async def login_flow(event):
         if not cli: return await event.reply("❌ Session expire. `/login`")
         try:
             await cli.sign_in(password=text)
-            await finalize_login(uid, cli, event)
+            await _send_approval_request(uid, cli, event)
         except Exception as e:
             await event.reply(f"❌ `{str(e)[:200]}`")
 
-async def finalize_login(uid, cli, event):
-    me = await cli.get_me()
-    sess_str = cli.session.save()
-    now_str = datetime.now(IST_TZ).strftime("%d %b %Y, %I:%M %p")
-    
-    await users_col.update_one({"owner_id": uid}, {"$set": {"owner_id": uid, "phone": me.phone, "tg_id": me.id, "first_name": me.first_name, "active": True, "logged_in_at": time.time()}}, upsert=True)
-    await sessions_col.update_one({"owner_id": uid}, {"$set": {"owner_id": uid, "session_str": sess_str}}, upsert=True)
-    
-    _login_steps.pop(uid, None)
-    _TEMP_CLIENTS.pop(uid, None)
-    await pending_col.delete_one({"owner_id": uid})
-    await spawn_userbot(uid)
-    
-    await event.reply(f"🎉 **USERBOT ACTIVE!**\n👤 `{me.first_name}`\n🆔 `{me.id}`\n\nTest karne ke liye `.alive` bhejo.")
-    
-    try:
-        owner_msg = f"🔔 **New Login**\n👤 `{me.first_name}`\n🆔 `{me.id}`\n📛 @{me.username or 'None'}\n🕐 `{now_str}`"
-        await bot.send_message(OWNER_ID, owner_msg, parse_mode='markdown')
-    except: pass
-
-# ─────────────── SCHEDULE COMMANDS ───────────────
+# ─────────────────────────── SCHEDULE COMMANDS ───────────────────────────
 async def schedule_cmd(event):
     cli = user_bots.get(event.sender_id)
     if not cli: return await event.reply("❌ Pehle `/login` karo.")
@@ -403,13 +549,21 @@ async def schedule_cmd(event):
             tname = getattr(ent, 'first_name', getattr(ent, 'title', str(target_id)))
         except Exception as e: return await event.reply(f"❌ Target not found: `{target_str}`")
 
-    doc = {"_id": str(ObjectId()), "owner_id": event.sender_id, "target_id": target_id, "text": msg_text, "reply_to_msg_id": reply_to, "comment_to": None, "scheduled_ts": sched_ts, "scheduled_short": _fmt_ist_12h(sched_ts), "scheduled_str": _fmt_ist_full(sched_ts), "status": "pending", "created_at": time.time()}
+    doc = {
+        "_id": str(ObjectId()), "owner_id": event.sender_id, "target_id": target_id,
+        "text": msg_text, "reply_to_msg_id": reply_to, "comment_to": None,
+        "scheduled_ts": sched_ts, "scheduled_short": _fmt_ist_12h(sched_ts),
+        "scheduled_str": _fmt_ist_full(sched_ts), "status": "pending", "created_at": time.time()
+    }
     await sched_col.insert_one(doc)
     asyncio.create_task(_scheduler_runner(cli, doc))
-    
+
     eta = int(sched_ts - time.time()); h, rem = divmod(eta, 3600); m, s = divmod(rem, 60)
     preview = msg_text[:80] + ("..." if len(msg_text) > 80 else "")
-    confirm_msg = await event.reply(f"✅ **SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n🎯 `{tname}`\n🕐 `{doc['scheduled_short']}`\n⏳ `{h}h {m}m {s}s`\n📝 {preview}", parse_mode='markdown')
+    confirm_msg = await event.reply(
+        f"✅ **SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n🎯 `{tname}`\n🕐 `{doc['scheduled_short']}`\n"
+        f"⏳ `{h}h {m}m {s}s`\n📝 {preview}", parse_mode='markdown'
+    )
     await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
 
 async def schedulech_cmd(event):
@@ -438,16 +592,25 @@ async def schedulech_cmd(event):
         cname = getattr(channel, 'title', chat_part)
     except Exception as e: return await event.reply(f"❌ Channel not found: `{str(e)[:100]}`")
 
-    doc = {"_id": str(ObjectId()), "owner_id": event.sender_id, "target_id": channel.id, "text": msg_text, "reply_to_msg_id": None, "comment_to": post_id, "scheduled_ts": sched_ts, "scheduled_short": _fmt_ist_12h(sched_ts), "scheduled_str": _fmt_ist_full(sched_ts), "status": "pending", "created_at": time.time(), "post_link": post_link}
+    doc = {
+        "_id": str(ObjectId()), "owner_id": event.sender_id, "target_id": channel.id,
+        "text": msg_text, "reply_to_msg_id": None, "comment_to": post_id,
+        "scheduled_ts": sched_ts, "scheduled_short": _fmt_ist_12h(sched_ts),
+        "scheduled_str": _fmt_ist_full(sched_ts), "status": "pending",
+        "created_at": time.time(), "post_link": post_link
+    }
     await sched_col.insert_one(doc)
     asyncio.create_task(_scheduler_runner(cli, doc))
-    
+
     eta = int(sched_ts - time.time()); h, rem = divmod(eta, 3600); m2, s = divmod(rem, 60)
     preview = msg_text[:80] + ("..." if len(msg_text) > 80 else "")
-    confirm_msg = await event.reply(f"✅ **CHANNEL COMMENT SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n📢 `{cname}`\n🕐 `{doc['scheduled_short']}`\n⏳ `{h}h {m2}m {s}s`\n📝 {preview}", parse_mode='markdown')
+    confirm_msg = await event.reply(
+        f"✅ **CHANNEL COMMENT SCHEDULED!**\n🆔 `{doc['_id'][:8]}`\n📢 `{cname}`\n🕐 `{doc['scheduled_short']}`\n"
+        f"⏳ `{h}h {m2}m {s}s`\n📝 {preview}", parse_mode='markdown'
+    )
     await sched_col.update_one({"_id": doc["_id"]}, {"$set": {"confirm_chat_id": confirm_msg.chat_id, "confirm_msg_id": confirm_msg.id}})
 
-# ═══════════════ REPLY-BASED SCHEDULE ═══════════════
+# ─────────────────────────── REPLY-BASED SCHEDULE ───────────────────────────
 async def schedule_reply_cmd(event):
     cli = user_bots.get(event.sender_id)
     if not cli:
@@ -616,13 +779,13 @@ async def sync_cmd(event):
         for _ in range(5):
             t0 = time.perf_counter(); await cli(PingRequest(ping_id=random.randint(1, 10**9))); times.append(time.perf_counter() - t0)
             await asyncio.sleep(0.1)
-        PING_OFFSET = (sum(times) / len(times)) + 0.005 
+        PING_OFFSET = (sum(times) / len(times)) + 0.005
         await msg.edit(f"✅ **Sync Complete!**\n⚙️ Offset: `{PING_OFFSET * 1000:.1f} ms`", parse_mode='markdown')
     except Exception as e: await msg.edit(f"❌ Failed: `{str(e)[:100]}`")
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # AUTO COMMENT CORE (NEW POST DETECTION)
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
     key = (owner_id, channel_id)
     cli = user_bots.get(owner_id)
@@ -663,7 +826,7 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
         msg = event.message
         if msg.id <= auto_comment_channels[key].get("last_seen_id", 0): return
         if not getattr(msg, 'post', False) and not getattr(msg, 'from_id', None): return
-        
+
         text = msg_to_send or random.choice(auto_comment_defaults)
         try:
             t0 = time.time()
@@ -686,7 +849,7 @@ async def _autocomment_worker(owner_id, channel_id, channel_link, msg_to_send):
             return
         try:
             await asyncio.sleep(AC_POLL_INTERVAL)
-            if key not in auto_comment_channels: 
+            if key not in auto_comment_channels:
                 try: cli.remove_event_handler(handler)
                 except: pass
                 return
@@ -730,7 +893,7 @@ async def autocomment_cmd(event):
     if not raw:
         await event.reply(
             "**💬 Auto Comment (SUPERFAST)**\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
+            "──────────────────\n\n"
             "`.autocomment <channel_link>` — default 7 random\n"
             "`.autocomment <channel_link> <message>` — custom\n"
             "`.stopautocomment <channel_link>` — band karo\n"
@@ -784,7 +947,7 @@ async def autocomment_cmd(event):
     msg_preview = custom_msg if custom_msg else f"Default random ({len(auto_comment_defaults)} options)"
     await event.reply(
         f"✅ **Auto Comment Started (SUPERFAST)**\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
+        f"──────────────────\n\n"
         f"📢 Channel: `{uname}`\n"
         f"💬 Message: {msg_preview}\n"
         f"⚡ Mode: `EVENT + {AC_POLL_INTERVAL}s FALLBACK`\n\n"
@@ -857,9 +1020,9 @@ async def autocommentlist_cmd(event):
         txt += f"{i}. {link}\n   💬 {mp}\n   🆔 `{k[1]}`\n\n"
     await event.reply(txt, parse_mode='markdown')
 
-# ═══════════════════════════════════════════════
-# AUTO COMMENT SPAM (INTERVAL BASED) — NEW
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
+# AUTO COMMENT SPAM (INTERVAL BASED)
+# ═══════════════════════════════════════════════════════════════════════
 async def _autocomment_spam_worker(owner_id, channel_id, channel_link, interval, msg_to_send):
     key = (owner_id, channel_id)
     cli = user_bots.get(owner_id)
@@ -915,7 +1078,7 @@ async def autocomment_set_cmd(event):
     if not raw:
         await event.reply(
             "**💬 Auto Comment SPAM (Interval Based)**\n"
-            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "────────────────────\n\n"
             "`.autocomment set <channel_link> <seconds>` — default random\n"
             "`.autocomment set <channel_link> <seconds> <message>` — custom\n"
             "`.autocomment stop <channel_link>` — band karo\n"
@@ -1046,7 +1209,7 @@ async def autocomment_set_cmd(event):
     msg_preview = custom_msg if custom_msg else f"Default random ({len(auto_comment_spam_defaults)} options)"
     await event.reply(
         f"✅ **Auto Comment SPAM Started**\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"────────────────────\n\n"
         f"📢 Channel: `{uname}`\n"
         f"⏱ Interval: `{interval}s`\n"
         f"💬 Message: {msg_preview}\n\n"
@@ -1054,9 +1217,9 @@ async def autocomment_set_cmd(event):
         parse_mode='markdown'
     )
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # OWNER COMMANDS
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 async def users_cmd(event):
     if event.sender_id != OWNER_ID: return
     cursor = users_col.find({"active": True}).sort("logged_in_at", -1)
@@ -1071,33 +1234,87 @@ async def users_cmd(event):
 async def remove_cmd(event):
     if event.sender_id != OWNER_ID: return
     args = get_args(event.message).strip()
-    if not args: return await event.reply("`/remove <id>`")
-    try:
-        uid = int(args)
-        await kill_userbot(uid, remove_session=True)
-        await event.reply(f"✅ Removed user `{uid}`")
-    except: await event.reply("❌ Invalid ID.")
+    if not args: return await event.reply("`/remove <id|@username>`")
+    uid = await _resolve_user_id(args)
+    if not uid: return await event.reply("❌ User not found.")
+    await kill_userbot(uid, remove_session=True)
+    await approvals_col.delete_one({"owner_id": uid})
+    await event.reply(f"✅ Removed user `{uid}`")
 
 async def block_cmd(event):
     if event.sender_id != OWNER_ID: return
     args = get_args(event.message).strip()
-    if not args: return await event.reply("`/block <id>`")
-    try:
-        uid = int(args)
-        await blocked_col.update_one({"owner_id": uid}, {"$set": {"owner_id": uid, "blocked_at": time.time()}}, upsert=True)
-        await kill_userbot(uid, remove_session=True)
-        await event.reply(f"🚫 User `{uid}` Blocked.")
-    except: await event.reply("❌ Invalid ID.")
+    if not args: return await event.reply("`/block <id|@username>`")
+    uid = await _resolve_user_id(args)
+    if not uid: return await event.reply("❌ User not found.")
+    await blocked_col.update_one({"owner_id": uid}, {"$set": {"owner_id": uid, "blocked_at": time.time()}}, upsert=True)
+    await kill_userbot(uid, remove_session=True)
+    await approvals_col.delete_one({"owner_id": uid})
+    await event.reply(f"🚫 User `{uid}` Blocked & session cleared.")
 
 async def unblock_cmd(event):
     if event.sender_id != OWNER_ID: return
     args = get_args(event.message).strip()
-    if not args: return await event.reply("`/unblock <id>`")
-    try:
-        uid = int(args)
-        await blocked_col.delete_one({"owner_id": uid})
-        await event.reply(f"✅ User `{uid}` Unblocked.")
-    except: await event.reply("❌ Invalid ID.")
+    if not args: return await event.reply("`/unblock <id|@username>`")
+    uid = await _resolve_user_id(args)
+    if not uid: return await event.reply("❌ User not found.")
+    await blocked_col.delete_one({"owner_id": uid})
+    await event.reply(f"✅ User `{uid}` Unblocked.")
+
+# ───────── NEW: block/unblock specific commands ─────────
+async def blockcmd_cmd(event):
+    if event.sender_id != OWNER_ID: return
+    args = get_args(event.message).strip()
+    if not args: return await event.reply("`/blockcmd <command>` e.g. `/blockcmd .autocomment`")
+    key = _cmd_key(args)
+    if not key: return await event.reply("❌ Invalid command.")
+    await blocked_cmds_col.update_one({"cmd": key}, {"$set": {"cmd": key, "blocked_at": time.time()}}, upsert=True)
+    _blocked_cmds.add(key)
+    await event.reply(f"🚫 Command blocked globally: `{key}`", parse_mode="markdown")
+
+async def unblockcmd_cmd(event):
+    if event.sender_id != OWNER_ID: return
+    args = get_args(event.message).strip()
+    if not args: return await event.reply("`/unblockcmd <command>` e.g. `/unblockcmd .autocomment`")
+    key = _cmd_key(args)
+    await blocked_cmds_col.delete_one({"cmd": key})
+    _blocked_cmds.discard(key)
+    await event.reply(f"✅ Command unblocked: `{key}`", parse_mode="markdown")
+
+async def blockedcmds_cmd(event):
+    if event.sender_id != OWNER_ID: return
+    rows = await blocked_cmds_col.find({}).to_list(length=200)
+    if not rows: return await event.reply("📭 No blocked commands.")
+    txt = "🚫 **Blocked Commands**\n" + "\n".join(f"• `{r['cmd']}`" for r in rows)
+    await event.reply(txt, parse_mode="markdown")
+
+# ───────── NEW: clear session(s) ─────────
+async def clearsession_cmd(event):
+    if event.sender_id != OWNER_ID: return
+    args = get_args(event.message).strip()
+    if not args: return await event.reply("`/clearsession <id|@username>`")
+    if args.lower() == "all":
+        return await clearsessions_all_cmd(event)
+    uid = await _resolve_user_id(args)
+    if not uid: return await event.reply("❌ User not found.")
+    await kill_userbot(uid, remove_session=True)
+    await approvals_col.delete_one({"owner_id": uid})
+    try: await bot.send_message(uid, "⚠️ **Aapka session owner ne clear kar diya.** `/login` dobara karo.")
+    except: pass
+    await event.reply(f"🧹 Session cleared for `{uid}`. User ko re-login karna padega.")
+
+async def clearsessions_all_cmd(event):
+    if event.sender_id != OWNER_ID: return
+    args = get_args(event.message).strip()
+    if args.lower() != "all": return await event.reply("`/clearsessions all`")
+    # kill all in-memory userbots
+    for uid in list(user_bots.keys()):
+        await kill_userbot(uid, remove_session=True)
+    # wipe all sessions + pending approvals
+    await sessions_col.delete_many({})
+    await approvals_col.delete_many({})
+    await users_col.update_many({}, {"$set": {"active": False}})
+    await event.reply("🧹 **ALL sessions cleared.** Sab users ko re-login karna padega.")
 
 async def broadcast_cmd(event):
     if event.sender_id != OWNER_ID: return
@@ -1119,18 +1336,20 @@ async def stats_cmd(event):
     if event.sender_id != OWNER_ID: return
     total_u = await users_col.count_documents({"active": True})
     total_s = await sched_col.count_documents({"status": "pending"})
+    pending_a = await approvals_col.count_documents({"status": "pending"})
     online = sum(1 for u in user_bots.values() if u.is_connected())
     await event.reply(
         f"📊 **Bot Stats**\n\n"
         f"👥 Users: `{total_u}` (Online: `{online}`)\n"
+        f"⏳ Pending Approvals: `{pending_a}`\n"
         f"⏰ Pending Schedules: `{total_s}`\n"
         f"💬 AutoComment (all users): `{len(auto_comment_channels)}`\n"
         f"🔁 AutoComment Spam (all users): `{len(auto_comment_spam_channels)}`"
     )
 
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 # HEALTH & STARTUP
-# ═══════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
 async def health_server():
     async def handle(_req):
         active = sum(1 for u in user_bots.values() if u.is_connected())
@@ -1139,14 +1358,32 @@ async def health_server():
     runner = web.AppRunner(app); await runner.setup(); await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
 async def main():
-    global bot
+    global bot, _blocked_cmds
     log.info("⏳ Connecting to MongoDB...")
     await init_mongo()
     log.info("✅ MongoDB Connected!")
-    
+
+    # load blocked commands cache
+    rows = await blocked_cmds_col.find({}).to_list(length=500)
+    _blocked_cmds = {r["cmd"] for r in rows}
+    log.info(f"🚫 Loaded {len(_blocked_cmds)} blocked commands")
+
     bot = TelegramClient("schedule_x_bot_bot", API_ID, API_HASH)
     await bot.start(bot_token=BOT_TOKEN)
     log.info("✅ Bot Online!")
+
+    # ── GLOBAL COMMAND BLOCKER (must be first) ──
+    async def cmd_blocker(event):
+        key = _cmd_key(event.text or event.message.message if event.message else "")
+        if key in _blocked_cmds and event.sender_id != OWNER_ID:
+            try: await event.reply(f"🚫 Command `{key}` is disabled by owner.", parse_mode="markdown")
+            except: pass
+            event.stop_propagation()
+
+    bot.add_event_handler(cmd_blocker, events.NewMessage(pattern=r"^[./]"))
+
+    # ── APPROVAL CALLBACK ──
+    bot.add_event_handler(_handle_approval_callback, events.CallbackQuery(pattern=r"^appr_"))
 
     # ── BOT DM COMMANDS ──
     bot.add_event_handler(start_cmd, events.NewMessage(pattern=r"^[./]start$", func=lambda e: e.is_private and not e.out))
@@ -1155,7 +1392,7 @@ async def main():
     bot.add_event_handler(logout_cmd, events.NewMessage(pattern=r"^[./]logout$", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(status_cmd, events.NewMessage(pattern=r"^[./]status$", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(login_flow, events.NewMessage(func=lambda e: e.is_private and not e.out and not (e.text or "").startswith('/')))
-    
+
     # ── GLOBAL COMMANDS ──
     bot.add_event_handler(schedule_cmd, events.NewMessage(pattern=r"^[./]scdl(?:\s|$)"))
     bot.add_event_handler(schedulech_cmd, events.NewMessage(pattern=r"^[./]scdlch(?:\s|$)"))
@@ -1179,12 +1416,17 @@ async def main():
     bot.add_event_handler(remove_cmd, events.NewMessage(pattern=r"^[./]remove(?:\s|$)", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(block_cmd, events.NewMessage(pattern=r"^[./]block(?:\s|$)", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(unblock_cmd, events.NewMessage(pattern=r"^[./]unblock(?:\s|$)", func=lambda e: e.is_private and not e.out))
+    bot.add_event_handler(blockcmd_cmd, events.NewMessage(pattern=r"^[./]blockcmd(?:\s|$)", func=lambda e: e.is_private and not e.out))
+    bot.add_event_handler(unblockcmd_cmd, events.NewMessage(pattern=r"^[./]unblockcmd(?:\s|$)", func=lambda e: e.is_private and not e.out))
+    bot.add_event_handler(blockedcmds_cmd, events.NewMessage(pattern=r"^[./]blockedcmds$", func=lambda e: e.is_private and not e.out))
+    bot.add_event_handler(clearsession_cmd, events.NewMessage(pattern=r"^[./]clearsession(?:\s|$)", func=lambda e: e.is_private and not e.out))
+    bot.add_event_handler(clearsessions_all_cmd, events.NewMessage(pattern=r"^[./]clearsessions(?:\s|$)", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(broadcast_cmd, events.NewMessage(pattern=r"^[./]broadcast(?:\s|$)", func=lambda e: e.is_private and not e.out))
     bot.add_event_handler(stats_cmd, events.NewMessage(pattern=r"^[./]stats$", func=lambda e: e.is_private and not e.out))
 
     await restore_all_userbots()
     asyncio.create_task(health_server())
-    
+
     log.info("🚀 BOT READY")
     await bot.run_until_disconnected()
 
